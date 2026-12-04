@@ -125,6 +125,7 @@ export async function loadSettings() {
     openaiModel: s.openaiModel || '',
     apifyToken: s.apifyToken || process.env.APIFY_TOKEN || '',
     apifyActor: s.apifyActor || '',
+    apifySearchActor: s.apifySearchActor || '',
     imageModel: s.imageModel || '',
     modules: s.modules || [],
   };
@@ -140,5 +141,6 @@ export const publicSettings = (s) => ({
   openaiModel: s.openaiModel,
   hasApifyToken: Boolean(s.apifyToken),
   apifyActor: s.apifyActor,
+  apifySearchActor: s.apifySearchActor,
   modules: s.modules,
 });

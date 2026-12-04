@@ -26,6 +26,17 @@ export async function startProfileRun(token, actor, profileUrl, maxPosts = 50, p
   return { runId: data.id, datasetId: data.defaultDatasetId, status: data.status };
 }
 
+// Recherche de posts par mots-clés sur tout LinkedIn (sans compte LinkedIn). Plusieurs noms de champs pour rester compatible.
+export const SEARCH_ACTOR = 'harvestapi~linkedin-post-search';
+export async function startSearchRun(token, actor, queries, maxPosts = 40, period = 'month') {
+  const list = (Array.isArray(queries) ? queries : [queries]).filter(Boolean);
+  const { data } = await call(token, `/acts/${actorPath(actor || SEARCH_ACTOR)}/runs`, {
+    method: 'POST',
+    body: JSON.stringify({ searchQueries: list, queries: list, keywords: list, maxPosts, postedLimit: period, sortBy: 'relevance' }),
+  });
+  return { runId: data.id, datasetId: data.defaultDatasetId, status: data.status };
+}
+
 export async function getRun(token, runId) {
   const { data } = await call(token, `/actor-runs/${runId}`);
   return { status: data.status, datasetId: data.defaultDatasetId };
@@ -55,6 +66,8 @@ export function normalizePost(it) {
   return {
     text: String(text).trim(),
     author,
+    authorUrl: it.author?.linkedinUrl || it.author?.url || it.authorProfileUrl || it.authorUrl || '',
+    avatar: [it.author?.avatar?.url, it.author?.avatar, it.author?.picture, it.author?.profilePicture, it.authorProfilePicture, it.authorAvatar].find((v) => typeof v === 'string' && /^https:\/\//.test(v)) || '',
     url: it.linkedinUrl || it.postUrl || it.url || it.post_url || '',
     likes: num(it.engagement?.likes, it.engagement?.reactions, it.stats?.total_reactions, it.reactionsCount, it.numLikes, it.likes, it.totalReactionCount),
     comments: num(it.engagement?.comments, it.stats?.comments, it.commentsCount, it.numComments, it.comments),

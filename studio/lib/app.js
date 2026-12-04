@@ -379,12 +379,12 @@ async function refreshProfile(db, settings, profile) {
     const fresh = posts.filter((p) => (!p.url || !known.has(p.url)) && !knownText.has(textKey(p.text)));
     db.veille.unshift(...fresh.map((p) => ({
       id: newId('vei'), source: 'agent', profileId: profile.id, clientId: profile.clientId || '', niche: profile.niche,
-      author: p.author || profile.name, url: p.url, text: p.text.slice(0, 3000), hook: p.text.split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 300) || '',
+      author: p.author || (profile.kind === 'search' ? '' : profile.name), authorUrl: p.authorUrl || '', avatar: p.avatar || '', searchQuery: profile.kind === 'search' ? profile.query : undefined, url: p.url, text: p.text.slice(0, 3000), hook: p.text.split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 300) || '',
       likes: p.likes || 0, comments: p.comments || 0, images: p.images || [], isDocument: !!p.isDocument,
       notes: p.images?.length ? (p.isDocument ? 'Carrousel' : 'Post avec image') : '', postedAt: p.postedAt, createdAt: now(),
     })));
     if (fresh.length) await startJob('/api/agent/digest', { profileId: profile.id }).catch((e) => console.error('digest', e.message));
-    if (!profile.name) profile.name = posts.find((p) => p.author)?.author || '';
+    if (!profile.name && profile.kind !== 'search') profile.name = posts.find((p) => p.author)?.author || '';
     profile.status = 'done';
     profile.postCount = db.veille.filter((v) => v.profileId === profile.id).length;
     profile.error = posts.length ? '' : "Aucun post trouvé : vérifie que le lien est un profil public avec des posts récents.";
@@ -397,7 +397,9 @@ async function refreshProfile(db, settings, profile) {
 
 async function startProfile(settings, profile, period = '3months') {
   if (!settings.apifyToken) throw new HttpError(400, "Ajoute ta clé Apify dans l'onglet Réglages pour analyser des profils.");
-  const run = await apify.startProfileRun(settings.apifyToken, settings.apifyActor, profile.url, 50, period);
+  const run = profile.kind === 'search'
+    ? await apify.startSearchRun(settings.apifyToken, settings.apifySearchActor, [profile.query], 40, period === '3months' ? 'month' : period)
+    : await apify.startProfileRun(settings.apifyToken, settings.apifyActor, profile.url, 50, period);
   Object.assign(profile, { status: 'running', runId: run.runId, datasetId: run.datasetId, error: '', updatedAt: now() });
 }
 
@@ -444,6 +446,7 @@ route('PUT', '/api/settings', async ({ settings, body }) => {
   if (body.clearOpenaiKey) next.openaiKey = '';
   if (body.apifyToken?.trim()) next.apifyToken = body.apifyToken.trim();
   if (typeof body.apifyActor === 'string') next.apifyActor = body.apifyActor.trim().replace('/', '~');
+  if (typeof body.apifySearchActor === 'string') next.apifySearchActor = body.apifySearchActor.trim().replace('/', '~');
   if (typeof body.openaiModel === 'string') next.openaiModel = /^[\w.:-]*$/.test(body.openaiModel.trim()) ? body.openaiModel.trim() : '';
   if (Array.isArray(body.modules)) {
     next.modules = body.modules
@@ -908,6 +911,36 @@ route('POST', '/api/posts/:id/recycle', async ({ db, settings, post }) => {
   Object.assign(copy, { text: text.slice(0, 3000), status: 'draft', stage: 'post', scheduledAt: '', recycledFrom: { id: post.id, publishedAt: post.publishedAt || '', changed: String(r.changed || '').slice(0, 300), metrics: post.metrics || null } });
   copy.history = [{ at: now(), action: 'Recyclé d’un post publié' }];
   return json({ post: copy });
+});
+
+// ---------- Recherche de posts par mots-clés (Apify) ----------
+route('POST', '/api/clients/:id/keywords/suggest', async ({ settings, client }) => {
+  const r = await askJson(settings, { system: `Tu prépares des recherches de posts LinkedIn pour la veille de cet auteur.
+# Matière du client
+${dec.matterText(client)}
+# Consigne
+Propose deux listes de requêtes de recherche LinkedIn, courtes (2 à 5 mots), en français, telles qu'elles apparaissent vraiment dans des posts :
+- "niche" : les sujets que traitent les créateurs qui parlent à sa cible (pour trouver des posts dont la forme inspire) ;
+- "clients" : les mots que ses clients idéaux emploient eux-mêmes quand ils parlent de leurs problèmes (pour entendre leur vrai langage).
+Évite les mots trop génériques seuls ("LinkedIn", "business"). 8 requêtes par liste. Réponds en json : { "niche": [], "clients": [] }`, user: 'Requêtes de recherche, en json.' }, { timeout: 50_000 });
+  const clean = (l) => [...new Set((Array.isArray(l) ? l : []).map((x) => String(x).trim().replace(/^["«]|["»]$/g, '').slice(0, 60)).filter((x) => x.length > 2))].slice(0, 10);
+  return json({ niche: clean(r.niche), clients: clean(r.clients) });
+});
+route('POST', '/api/clients/:id/searches', async ({ db, settings, client, body }) => {
+  const kind = body.kind === 'clients' ? 'clients' : 'niche';
+  const queries = [...new Set((Array.isArray(body.queries) ? body.queries : []).map((q) => String(q).trim().slice(0, 60)).filter((q) => q.length > 2))].slice(0, 10);
+  if (!queries.length) throw new HttpError(400, 'Ajoute au moins un mot-clé.');
+  if (!settings.apifyToken) throw new HttpError(400, "Ajoute ta clé Apify dans l'onglet Réglages.");
+  const existing = db.profiles.filter((p) => p.kind === 'search' && p.clientId === client.id);
+  if (existing.length + queries.filter((q) => !existing.some((e) => e.query.toLowerCase() === q.toLowerCase())).length > 20) throw new HttpError(400, '20 recherches au maximum par client : supprimes-en avant d’en ajouter.');
+  const started = [];
+  for (const q of queries) {
+    let s = existing.find((e) => e.query.toLowerCase() === q.toLowerCase());
+    if (!s) { s = { id: newId('pro'), kind: 'search', searchKind: kind, query: q, url: '', clientId: client.id, niche: client.niche || '', name: `« ${q} »`, status: 'new', auto: true, createdAt: now() }; db.profiles.unshift(s); }
+    await startProfile(settings, s, 'month').catch((e) => { s.status = 'error'; s.error = e.message; });
+    started.push(s);
+  }
+  return json({ started: started.length, searches: started });
 });
 
 // ---------- Créneaux habituels de publication ----------

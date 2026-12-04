@@ -830,7 +830,7 @@ function watchCard(ref, { full = false } = {}) {
   const lines = v?.lines || [];
   return `<article class="card watch-card ${rating > 0 ? 'liked' : rating < 0 ? 'rejected' : ''}" id="ref-${esc(ref.id)}">
     <div class="li watch-li">
-      <div class="li-head"><div class="avatar">${initials(ref.author || '?')}</div><div style="flex:1;min-width:0"><div class="li-name">${esc(ref.author || 'Auteur non renseigné')}</div><div class="li-sub">${esc([refDate(ref), ref.isDocument ? 'carrousel' : ''].filter(Boolean).join(' · ') || 'LinkedIn')} · 🌐</div></div>
+      <div class="li-head">${ref.avatar && /^https:\/\//.test(ref.avatar) ? `<img class="avatar" src="${esc(ref.avatar)}" alt="" referrerpolicy="no-referrer" data-i="${esc(initials(ref.author || '?'))}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'avatar',textContent:this.dataset.i}))">` : `<div class="avatar">${initials(ref.author || '?')}</div>`}<div style="flex:1;min-width:0"><div class="li-name">${esc(ref.author || 'Auteur non renseigné')}</div><div class="li-sub">${esc([refDate(ref), ref.isDocument ? 'carrousel' : '', ref.searchQuery ? `trouvé avec « ${ref.searchQuery} »` : ''].filter(Boolean).join(' · ') || 'LinkedIn')} · 🌐</div></div>
         ${ref.url && /^https:\/\//i.test(ref.url) ? `<a class="small" href="${esc(ref.url)}" target="_blank" rel="noopener noreferrer" title="Voir sur LinkedIn">↗</a>` : ''}</div>
       <div class="li-text watch-text ${open || !long ? '' : 'folded'}">${detail
         ? ref.text.split(/\n/).map((l) => { const t = l.trim(); if (!t) return '<br>'; const a = lines.find((x) => x.text === t); return `<button class="watch-line ${a ? (a.liked ? 'up' : 'down') : ''}" data-action="watch-line" data-id="${esc(ref.id)}" data-line="${esc(t)}" title="${a ? esc(a.reason || (a.liked ? 'aimée' : 'rejetée')) : 'Donner un avis sur cette phrase'}">${esc(l)}</button>`; }).join('')
@@ -2045,9 +2045,33 @@ function nicheChips(items = ui.data.veille) {
 }
 
 // ---------- Agent de veille : suit les concurrents du client chaque semaine (via Apify) ----------
+// Recherche par mots-clés : posts de tout LinkedIn, sur les sujets de la niche et dans les mots des clients idéaux.
+function searchCard() {
+  const c = client();
+  const list = (ui.data.profiles || []).filter((p) => p.kind === 'search' && p.clientId === c.id);
+  const sug = ui.keywordSuggest?.clientId === c.id ? ui.keywordSuggest : null;
+  const count = (p) => ui.data.veille.filter((v) => v.profileId === p.id).length;
+  const st = (p) => p.status === 'running' ? '⏳ en cours' : p.status === 'error' ? `⚠️ ${esc(p.error || 'erreur')}` : p.updatedAt ? `✓ ${count(p)} posts` : 'pas encore lancée';
+  const group = (kind, title, help) => {
+    const mine = list.filter((p) => (p.searchKind || 'niche') === kind);
+    const proposals = (sug?.[kind] || []).filter((q) => !mine.some((p) => p.query.toLowerCase() === q.toLowerCase()));
+    return `<div class="stack" style="gap:6px"><b>${title}</b><span class="small">${help}</span>
+      ${mine.length ? `<div class="chips">${mine.map((p) => `<span class="chip on" title="${esc(st(p))}">${esc(p.query)} <span class="small">${esc(st(p))}</span> <button class="btn ghost sm" data-action="agent-del" data-id="${p.id}" title="Supprimer">✕</button></span>`).join('')}</div>` : ''}
+      ${proposals.length ? `<div class="chips">${proposals.map((q) => `<label class="chip"><input type="checkbox" data-kw="${kind}" value="${esc(q)}" checked> ${esc(q)}</label>`).join('')}</div>` : ''}
+      <div class="row"><input id="kwInput-${kind}" data-novoice placeholder="Tes propres mots-clés, séparés par des virgules" style="flex:1;min-width:200px"><button class="btn sm" data-action="kw-launch" data-id="${kind}" ${ui.data.settings.hasApifyToken ? '' : 'disabled'}>Lancer la recherche</button></div></div>`;
+  };
+  return `<section class="card stack">
+    <div class="row between"><h3 style="margin:0">🔎 Recherche de posts par mots-clés · ${esc(c.name)}</h3>
+      <button class="btn soft sm" data-action="kw-suggest" ${ui.job?.kind === 'kw' || !ui.data.settings.hasOpenaiKey ? 'disabled' : ''}>${ui.job?.kind === 'kw' ? 'Réflexion…' : '✨ Proposer depuis la fiche client'}</button></div>
+    <p class="small" style="margin:0">Va chercher des posts sur tout LinkedIn, pas seulement chez les profils suivis. Chaque recherche est relancée chaque semaine et les nouveaux posts arrivent dans la galerie. Coût : quelques centimes de crédit Apify par recherche. Ton compte LinkedIn n’est jamais utilisé.</p>
+    ${group('niche', 'Sujets de ta niche', 'Posts de créateurs qui parlent à ta cible : pour l’inspiration de forme.')}
+    ${group('clients', 'Les mots de tes clients idéaux', 'Posts où tes clients idéaux parlent de leurs problèmes : pour entendre leur vrai langage et vérifier tes hypothèses.')}
+  </section>`;
+}
+
 function agentCard() {
   const c = client();
-  const list = (ui.data.profiles || []).filter((p) => p.clientId === c.id);
+  const list = (ui.data.profiles || []).filter((p) => p.clientId === c.id && !p.own && p.kind !== 'search');
   const hasKey = ui.data.settings.hasApifyToken;
   const running = list.filter((p) => p.status === 'running').length;
   const st = (p) => p.status === 'running' ? '⏳ en cours' : p.status === 'error' ? `⚠️ ${esc(p.error || 'erreur')}` : p.updatedAt ? `✓ ${fmtDate(p.updatedAt)}${p.lastDigest ? ` · ${p.postCount || 0} posts · ${p.lastDigest.visuals || 0} visuels récupérés` : ''}` : 'jamais lancé';
@@ -2068,6 +2092,7 @@ function renderVeilleSources() {
   const j = ui.job?.kind === 'paste' ? ui.job : null;
   view.innerHTML = `
     <h2>Veille</h2>
+    ${searchCard()}
     ${agentCard()}
     <p class="sub">Tu peux aussi copier-coller à la main : l'IA retrouve chaque post, ses j'aime, ses commentaires, son sujet et son type de hook.</p>
     <div class="two-col">
@@ -2437,6 +2462,20 @@ const actions = {
       await refresh();
       if (ui.clientId === clientId) { ui.studioPost = r.post.id; ui.atStep[r.post.id] = 'post'; actions.go('atelier'); toast('Brouillon créé : relis-le et critique-le dans l’Atelier.'); }
     } finally { ui.job = null; render(); }
+  },
+  async 'kw-suggest'() {
+    if (ui.job && !ui.job.finished) throw new Error('Un traitement est déjà en cours.');
+    ui.job = { kind: 'kw', total: 1, done: 0, step: '' }; render();
+    try { const r = await api('POST', `/api/clients/${ui.clientId}/keywords/suggest`, {}); ui.keywordSuggest = { clientId: ui.clientId, ...r }; } finally { ui.job = null; render(); }
+  },
+  async 'kw-launch'(kind) {
+    const typed = ($(`#kwInput-${kind}`)?.value || '').split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
+    const checked = [...view.querySelectorAll(`input[data-kw="${kind}"]:checked`)].map((x) => x.value);
+    const queries = [...new Set([...checked, ...typed])];
+    if (!queries.length) return toast('Coche ou écris au moins un mot-clé');
+    const r = await api('POST', `/api/clients/${ui.clientId}/searches`, { kind, queries });
+    if (ui.keywordSuggest) ui.keywordSuggest[kind] = (ui.keywordSuggest[kind] || []).filter((q) => !queries.includes(q));
+    await refresh(); toast(`${r.started} recherche${r.started > 1 ? 's' : ''} lancée${r.started > 1 ? 's' : ''} : résultats dans quelques minutes`);
   },
   async 'ideas-gen'() {
     if (ui.job && !ui.job.finished) throw new Error('Un traitement est déjà en cours.');
