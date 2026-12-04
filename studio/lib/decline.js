@@ -93,7 +93,7 @@ export function likedReferences(client, veille, { subject = '', excludeId = '', 
     .slice(0, n);
 }
 
-const INTEGRITY = `# Intégrité (non négociable)
+export const INTEGRITY = `# Intégrité (non négociable)
 - Les faits viennent UNIQUEMENT de la « Matière du client ». N'invente aucune histoire vécue, aucun client, aucun chiffre, aucun montant, aucun résultat, aucune ressource (guide, PDF, lien).
 - Si la mécanique de la référence repose sur une anecdote personnelle et que la matière n'en contient pas, transpose : observation de terrain formulée comme telle (« je vois souvent… »), scène typique de la cible, ou conviction argumentée. Jamais de faux souvenir à la première personne.
 - Aucun champ à compléter, aucun crochet, aucune variable.

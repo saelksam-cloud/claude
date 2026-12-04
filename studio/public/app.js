@@ -120,7 +120,7 @@ function toast(msg, isError = false) {
 
 class AuthError extends Error {}
 // Les appels IA longs passent par une tâche d'arrière-plan (Netlify coupe les requêtes normales à 30 s).
-const LONG_API = /^\/api\/(clients\/[^/]+\/decline|jobs-test|generate|agent\/run|plan|write|hooks\/ideas|hooks\/generate|hooks\/optimize|study|veille\/paste|veille\/structures|banners\/(suggest|analyze|chat|palettes)|profile\/audit|visuals\/plan|visuals\/item|visuals\/[^/]+\/(chat|design-page|redesign)|images|posts\/[^/]+\/(design|hooks|chat|visual|visual-from|quality|action|feedback|rewrite|image\/generate|image\/auto))$/;
+const LONG_API = /^\/api\/(clients\/[^/]+\/(decline|ideas)|posts\/[^/]+\/recycle|jobs-test|generate|agent\/run|plan|write|hooks\/ideas|hooks\/generate|hooks\/optimize|study|veille\/paste|veille\/structures|banners\/(suggest|analyze|chat|palettes)|profile\/audit|visuals\/plan|visuals\/item|visuals\/[^/]+\/(chat|design-page|redesign)|images|posts\/[^/]+\/(design|hooks|chat|visual|visual-from|quality|action|feedback|rewrite|image\/generate|image\/auto))$/;
 async function api(method, url, body) {
   if (method === 'POST' && LONG_API.test(url)) return apiLong(method, url, body);
   return apiDirect(method, url, body);
@@ -1219,6 +1219,62 @@ function renderAtelier() {
   const vl = $('#visChatLog'); if (vl) vl.scrollTop = vl.scrollHeight;
 }
 
+// Idées de sujets : l'IA propose à partir de la fiche, des sujets déjà traités et de la veille ; on garde, on écarte, ou on cherche les hooks.
+function ideasCard(c, busy) {
+  const list = (c.adn?.ideas || []).filter((i) => i.status === 'new' || i.status === 'kept');
+  const running = ui.job?.kind === 'ideas';
+  const row = (i) => `<div class="hk-row"><div><div class="hk-text">${i.status === 'kept' ? '★ ' : ''}${esc(i.title)}</div>
+      <div class="small">${pillarTag(i.pillar)} ${esc(i.angle || '')}</div>
+      ${i.why ? `<div class="small muted">${esc(i.why)}</div>` : ''}
+      ${i.needs ? `<div class="small warn-text">À fournir pour l’écrire : ${esc(i.needs)}</div>` : ''}</div>
+    <span class="row" style="gap:4px;flex:none"><button class="btn primary sm" data-action="idea-use" data-id="${i.id}" ${busy ? 'disabled' : ''}>Trouver les hooks →</button>
+      ${i.status === 'new' ? `<button class="btn ghost sm" data-action="idea-set" data-id="${i.id}|kept" title="Garder pour plus tard">★</button>` : ''}
+      <button class="btn ghost sm" data-action="idea-set" data-id="${i.id}|rejected" title="Écarter">✕</button></span></div>`;
+  return `<section class="at-node stack" style="margin-top:14px">
+    <header class="at-head"><span class="at-step">💡</span><h3>Idées de sujets</h3>
+      <button class="btn soft sm" data-action="ideas-gen" ${busy || !ui.data.settings.hasOpenaiKey ? 'disabled' : ''}>${running ? 'Réflexion… (1 min)' : '✨ Proposer 10 idées'}</button></header>
+    ${list.length ? `<div class="hk-list">${list.slice(0, 12).map(row).join('')}</div>` : '<p class="small" style="margin:0">L’IA propose des sujets tirés de ta fiche, de ce qui marche dans ta niche, et différents de ce que tu as déjà publié. Tu choisis, puis elle cherche les hooks.</p>'}
+  </section>`;
+}
+// Recycler : les posts publiés qui ont le mieux marché, réécrits avec une nouvelle accroche.
+const postScore = (p) => (p.metrics ? (Number(p.metrics.reactions) || 0) + 2 * (Number(p.metrics.comments) || 0) + (Number(p.metrics.impressions) || 0) / 100 : 0);
+function recycleCard(c, busy) {
+  const pub = ui.data.posts.filter((p) => p.clientId === c.id && p.status === 'published' && !ui.data.posts.some((x) => x.recycledFrom?.id === p.id))
+    .sort((a, b) => postScore(b) - postScore(a) || String(a.publishedAt).localeCompare(String(b.publishedAt))).slice(0, 4);
+  if (!pub.length) return '';
+  return `<section class="at-node stack" style="margin-top:14px">
+    <header class="at-head"><span class="at-step">♻</span><h3>Recycler un post déjà publié</h3></header>
+    <p class="small" style="margin:0">Même idée, mêmes faits, nouvelle accroche et nouvel angle. Les mieux notés d’abord.</p>
+    <div class="hk-list">${pub.map((p) => `<div class="hk-row"><div><div class="hk-text">${esc(p.text.split('\n')[0].slice(0, 120))}</div>
+      <div class="small">Publié ${p.publishedAt ? new Date(p.publishedAt).toLocaleDateString('fr-FR') : ''}${p.metrics ? ` · ${p.metrics.impressions != null ? `${p.metrics.impressions} vues · ` : ''}${p.metrics.reactions ?? '?'} réactions · ${p.metrics.comments ?? '?'} commentaires` : ' · pas encore de stats'}</div></div>
+      <button class="btn primary sm" style="flex:none" data-action="recycle" data-id="${p.id}" ${busy ? 'disabled' : ''}>${ui.job?.kind === 'recycle' && ui.job.postId === p.id ? 'Réécriture…' : 'Recycler →'}</button></div>`).join('')}</div>
+  </section>`;
+}
+
+// Créneaux habituels du client (heure de Paris) → prochaines dates libres.
+const DAY_FR = { sun: 'dim', mon: 'lun', tue: 'mar', wed: 'mer', thu: 'jeu', fri: 'ven', sat: 'sam' };
+const DAY_EN = Object.fromEntries(Object.entries(DAY_FR).map(([k, v]) => [v, k]));
+const DAY_IDX = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+function nextSlots(c, n = 4, skipId = '') {
+  const slots = c.slots || [];
+  if (!slots.length) return [];
+  const taken = new Set(ui.data.posts.filter((p) => p.clientId === c.id && p.id !== skipId && p.scheduledAt && ['approved', 'published'].includes(p.status)).map((p) => new Date(p.scheduledAt).toDateString()));
+  const out = [];
+  const d = new Date(); d.setSeconds(0, 0);
+  for (let i = 0; i < 60 && out.length < n; i++) {
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate() + i);
+    for (const s of slots) {
+      const [k, hm] = s.split(' ');
+      if (DAY_IDX[day.getDay()] !== k) continue;
+      const [h, m] = hm.split(':').map(Number);
+      const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m);
+      if (at > new Date(Date.now() + 30 * 60_000) && !taken.has(at.toDateString())) out.push(at);
+    }
+  }
+  return out.sort((a, b) => a - b).slice(0, n);
+}
+const slotsText = (c) => (c.slots || []).map((s) => `${DAY_FR[s.split(' ')[0]]} ${s.split(' ')[1]}`).join(', ');
+
 // Étape 1 : choisir (ou trouver) un hook — ou partir d'un post déjà écrit.
 function atHookStep(p, c) {
   if (p) return `<div class="at-node at-wide stack"><h3 style="margin:0">Le hook de ce post</h3>${hooksPanel(p)}<div class="row"><button class="btn primary" data-action="at-step" data-id="post">Continuer vers le post →</button></div></div>`;
@@ -1230,7 +1286,7 @@ function atHookStep(p, c) {
   const manual = ui.manual[c.id] || '';
   const row = (h, act, id) => `<div class="hk-row"><div><div class="hk-text">${esc(h.text)}</div><div class="small">${pillarTag(h.pillar)} ${esc(h.idea || '')}</div></div>
     <span class="row" style="gap:4px;flex:none"><button class="btn primary sm" data-action="${act}" data-id="${id}" ${busy ? 'disabled' : ''}>Choisir ce hook →</button>${act === 'hook-choose' ? `<button class="btn ghost sm" data-action="hook-reject" data-id="${id}" title="Écarter">✕</button>` : ''}</span></div>`;
-  return `<div class="at-two">
+  return `${ideasCard(c, busy).replace('style="margin-top:14px"', 'style="margin-bottom:14px"')}<div class="at-two">
     <section class="at-node stack">
       <header class="at-head"><span class="at-step">1</span><h3>Choisis ton hook</h3></header>
       ${creating ? `<div class="job-inline small"><div class="progress"><span style="width:${Math.round((100 * creating.done) / creating.total)}%"></span></div><span>${esc(creating.step)}</span></div>` : ''}
@@ -1248,6 +1304,7 @@ function atHookStep(p, c) {
         <span class="row"><button class="btn sm ghost" data-action="manual-use" data-id="post" ${manual.trim() ? '' : 'disabled'}>Le retravailler d'abord</button><button class="btn primary sm" id="manualSave" data-action="manual-use" data-id="visual" ${manual.trim() ? '' : 'disabled'}>Faire le visuel →</button></span></div>
     </section>
   </div>
+  ${recycleCard(c, busy)}
   <section class="at-node stack" style="margin-top:14px">
     <header class="at-head"><span class="at-step">♥</span><h3>Partir d’un post de veille que j’aime</h3><button class="btn ghost sm" data-action="veille-tab" data-id="posts">Ouvrir la veille →</button></header>
     ${(() => { const liked = watchRefs().filter((r) => refVote(r.id)?.rating > 0).sort((a, b) => (refVote(b.id).rating - refVote(a.id).rating)).slice(0, 4);
@@ -1369,7 +1426,9 @@ function atPublishStep(p, c) {
         ${p.document ? `<div class="small">📎 Carrousel PDF : ${esc(p.documentTitle || '')}</div>` : ''}
       </div></section>
     <section class="at-node stack"><header class="at-head"><h3>Quand ?</h3></header>
+      ${p.status !== 'published' ? (() => { const next = nextSlots(c, 4, p.id); return next.length ? `<div class="small">Mes prochains créneaux libres :</div><div class="chips">${next.map((d) => `<button class="chip" data-action="slot-pick" data-id="${p.id}|${d.toISOString()}">${d.toLocaleString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</button>`).join('')}</div>` : ''; })() : ''}
       <label class="f">Date et heure<input type="datetime-local" data-date="${p.id}" value="${toLocalInput(p.scheduledAt)}"></label>
+      <div class="small">Créneaux habituels : ${esc(slotsText(c) || 'aucun')} <button class="btn ghost sm" data-action="slots-edit">Modifier</button></div>
       <div class="at-when ${w.warn ? 'warn' : ''}">${esc(w.text)}</div>
       ${p.error ? `<div class="alert err">${esc(p.error)}</div>` : ''}
       ${!c.linkedin ? '<div class="alert warn">LinkedIn non connecté pour ce client : le post sera prêt mais pas publié.</div>' : ''}
@@ -2374,6 +2433,37 @@ const actions = {
       await refresh();
       if (ui.clientId === clientId) { ui.studioPost = r.post.id; ui.atStep[r.post.id] = 'post'; actions.go('atelier'); toast('Brouillon créé : relis-le et critique-le dans l’Atelier.'); }
     } finally { ui.job = null; render(); }
+  },
+  async 'ideas-gen'() {
+    if (ui.job && !ui.job.finished) throw new Error('Un traitement est déjà en cours.');
+    ui.job = { kind: 'ideas', total: 1, done: 0, step: 'Recherche d’idées…' }; render();
+    try { await api('POST', `/api/clients/${ui.clientId}/ideas`, { pillar: ui.hookPillar || '' }); await refresh(); } finally { ui.job = null; render(); }
+  },
+  async 'idea-set'(arg) { const [id, status] = arg.split('|'); await api('PUT', `/api/clients/${ui.clientId}/ideas/${id}`, { status }); await refresh(); },
+  async 'idea-use'(id) {
+    const i = (client().adn?.ideas || []).find((x) => x.id === id); if (!i) return;
+    ui.hookTopic = `${i.title}${i.angle ? ` — ${i.angle}` : ''}`; if (i.pillar) ui.hookPillar = i.pillar;
+    await api('PUT', `/api/clients/${ui.clientId}/ideas/${id}`, { status: 'used' });
+    render(); const el = $('#hookTopic'); if (el) el.value = ui.hookTopic;
+    await actions['hook-ideas']();
+  },
+  async recycle(id) {
+    if (ui.job && !ui.job.finished) throw new Error('Un traitement est déjà en cours.');
+    const clientId = ui.clientId;
+    ui.job = { kind: 'recycle', postId: id, total: 1, done: 0, step: 'Réécriture…' }; render();
+    try {
+      const r = await api('POST', `/api/posts/${id}/recycle`, {});
+      ui.job = null; await refresh();
+      if (ui.clientId === clientId) { ui.studioPost = r.post.id; ui.atStep[r.post.id] = 'post'; actions.go('atelier'); toast('Version recyclée créée : relis-la avant de la programmer.'); }
+    } finally { ui.job = null; render(); }
+  },
+  async 'slot-pick'(arg) { const [id, iso] = arg.split('|'); await api('PUT', `/api/posts/${id}`, { scheduledAt: iso }); await refresh(); toast('Date choisie'); },
+  async 'slots-edit'() {
+    const c = client();
+    const a = await ask({ title: 'Mes créneaux de publication', submit: 'Enregistrer', fields: [{ name: 'slots', label: 'Jours et heures (heure de Paris), séparés par des virgules', value: slotsText(c), placeholder: 'mar 07:30, jeu 07:30' }] });
+    if (!a) return;
+    const slots = a.slots.split(/[,;]/).map((x) => x.trim().toLowerCase().replace('h', ':')).map((x) => { const [d, t] = x.split(/\s+/); const [h, m = '00'] = String(t || '').split(':'); return DAY_EN[d?.slice(0, 3)] && h ? `${DAY_EN[d.slice(0, 3)]} ${h.padStart(2, '0')}:${m.padStart(2, '0')}` : ''; }).filter(Boolean);
+    await api('PUT', `/api/clients/${c.id}/slots`, { slots }); await refresh(); toast(slots.length ? `${slots.length} créneau${slots.length > 1 ? 'x' : ''} enregistré${slots.length > 1 ? 's' : ''}` : 'Créneaux effacés');
   },
   async 'lesson-hook'(lid) { const l = (client().adn?.lessons || []).find((x) => x.id === lid); if (!l) return; await api('POST', `/api/clients/${ui.clientId}/teach`, { hooks: l.text }); await api('DELETE', `/api/clients/${ui.clientId}/lessons/${lid}`); await refresh(); toast('Rangé dans tes hooks aimés'); },
   async 'lessons-to-hooks'() {

@@ -14,6 +14,7 @@ import * as apify from './apify.js';
 import { chat } from './ai.js';
 import * as dec from './decline.js';
 import * as rw from './rewrite.js';
+import * as ideas from './ideas.js';
 import * as sami from './profile-sami.js';
 import * as ed from './editorial.js';
 import { bannerCopyPrompt, profileAuditPrompt, visualPlanPrompt, visualItemPrompt, visualForPostPrompt, visualFromReferencePrompt, visualChatPrompt, designBriefPrompt, designImagePrompt, bannerAnalyzePrompt, bannerChatPrompt, bannerPalettesPrompt } from './profile.js';
@@ -870,6 +871,70 @@ route('POST', '/api/clients/:id/watch-vote', async ({ db, client, body }) => {
   return json({ refId: ref.id, vote });
 });
 // Préférences confirmées en toutes lettres par le client (prioritaires sur toute déduction).
+// ---------- Idées de sujets ----------
+route('POST', '/api/clients/:id/ideas', async ({ db, settings, client, body }) => {
+  const bank = client.adn?.ideas || [];
+  const pillar = ideas.PILLAR_KEYS.includes(body.pillar) ? body.pillar : '';
+  const r = await askJson(settings, ideas.ideasPrompt({
+    client, pillar, count: 10,
+    posts: db.posts.filter((p) => p.clientId === client.id),
+    veille: writingReferences(db, client),
+    kept: bank.filter((i) => i.status === 'kept' || i.status === 'used').map((i) => i.title),
+    rejected: bank.filter((i) => i.status === 'rejected').map((i) => i.title),
+  }), { timeout: 80_000 });
+  const fresh = (r.ideas || []).filter((i) => i?.title).map((i) => ({
+    id: newId('idea'), title: String(i.title).trim().slice(0, 200), angle: String(i.angle || '').slice(0, 300),
+    pillar: ideas.PILLAR_KEYS.includes(i.pillar) ? i.pillar : '', why: String(i.why || '').slice(0, 300), needs: String(i.needs || '').slice(0, 200), status: 'new', at: now(),
+  }));
+  client.adn ||= {};
+  client.adn.ideas = [...fresh, ...bank.filter((i) => i.status !== 'new')].slice(0, 120);
+  return json({ ideas: fresh });
+});
+route('PUT', '/api/clients/:id/ideas/:iid', async ({ client, params, body }) => {
+  const idea = (client.adn?.ideas || []).find((i) => i.id === params.iid);
+  if (!idea) throw new HttpError(404, 'Idée introuvable');
+  if (['new', 'kept', 'used', 'rejected'].includes(body.status)) idea.status = body.status;
+  return json(idea);
+});
+
+// ---------- Recyclage d'un post publié ----------
+route('POST', '/api/posts/:id/recycle', async ({ db, settings, post }) => {
+  if (post.status !== 'published') throw new HttpError(400, 'Seul un post déjà publié peut être recyclé.');
+  const client = clientOf(db, post.clientId);
+  const r = await askJson(settings, ideas.recyclePrompt({ client, post }), { timeout: 70_000 });
+  const text = String(r.text || '').replace(/\*\*|__/g, '').trim();
+  if (!text || dec.hasPlaceholder(text)) throw new HttpError(502, 'Recyclage vide : réessaie.');
+  const [copy] = importPosts(db, client.id, [{ text: 'x', theme: post.theme || '', format: post.format || 'Texte' }]);
+  Object.assign(copy, { text: text.slice(0, 3000), status: 'draft', stage: 'post', scheduledAt: '', recycledFrom: { id: post.id, publishedAt: post.publishedAt || '', changed: String(r.changed || '').slice(0, 300), metrics: post.metrics || null } });
+  copy.history = [{ at: now(), action: 'Recyclé d’un post publié' }];
+  return json({ post: copy });
+});
+
+// ---------- Créneaux habituels de publication ----------
+route('PUT', '/api/clients/:id/slots', async ({ client, body }) => {
+  client.slots = ideas.cleanSlots(body.slots);
+  return json({ slots: client.slots });
+});
+
+// ---------- Import de statistiques externes (ex. The Engine, export LinkedIn) ----------
+route('POST', '/api/clients/:id/import-stats', async ({ db, client, body }) => {
+  const items = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
+  const source = String(body.source || 'import').slice(0, 30);
+  const published = db.posts.filter((p) => p.clientId === client.id && p.status === 'published');
+  let matched = 0;
+  const unmatched = [];
+  for (const it of items) {
+    const post = published.find((p) => rw.samePost(p.text, it.text || it.excerpt || ''));
+    if (!post) { unmatched.push(String(it.text || it.excerpt || '').slice(0, 80)); continue; }
+    const m = post.metrics || {};
+    if (m.source === 'manuel') continue;
+    const n = (v) => (v === null || v === undefined || v === '' ? null : Math.max(0, Number(v) || 0));
+    post.metrics = { ...m, impressions: n(it.impressions) ?? m.impressions ?? null, reactions: n(it.reactions) ?? m.reactions ?? null, comments: n(it.comments) ?? m.comments ?? null, url: it.url || m.url || '', source, updatedAt: now() };
+    matched++;
+  }
+  return json({ matched, unmatched });
+});
+
 // ---------- Profil LinkedIn du client (stats de ses posts publiés) ----------
 route('POST', '/api/clients/:id/own-profile', async ({ db, settings, client, body }) => {
   const url = String(body.url || '').trim().split('?')[0];
@@ -1796,7 +1861,7 @@ async function mergeSave(beforeJson, db) {
 
 // ---------- Tâches longues : exécutées par une fonction d'arrière-plan (15 min max au lieu de 30 s) ----------
 const jobs = () => getStore({ name: 'jobs', consistency: 'strong' });
-const LONG_ROUTE = /^\/api\/(clients\/[^/]+\/decline|jobs-test|generate|agent\/(digest|run)|plan|write|hooks\/ideas|hooks\/generate|hooks\/optimize|study|veille\/paste|veille\/structures|banners\/(suggest|analyze|chat|palettes)|profile\/audit|visuals\/plan|visuals\/item|visuals\/[^/]+\/(chat|design-page|redesign)|images|posts\/[^/]+\/(design|hooks|chat|visual|visual-from|quality|action|feedback|rewrite|image\/generate|image\/auto))$/;
+const LONG_ROUTE = /^\/api\/(clients\/[^/]+\/(decline|ideas)|posts\/[^/]+\/recycle|jobs-test|generate|agent\/(digest|run)|plan|write|hooks\/ideas|hooks\/generate|hooks\/optimize|study|veille\/paste|veille\/structures|banners\/(suggest|analyze|chat|palettes)|profile\/audit|visuals\/plan|visuals\/item|visuals\/[^/]+\/(chat|design-page|redesign)|images|posts\/[^/]+\/(design|hooks|chat|visual|visual-from|quality|action|feedback|rewrite|image\/generate|image\/auto))$/;
 async function startJob(path, body = {}, method = 'POST') {
   const id = `job_${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}`;
   const token = crypto.randomBytes(16).toString('hex');
