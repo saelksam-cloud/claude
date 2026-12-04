@@ -829,14 +829,16 @@ function watchCard(ref, { full = false } = {}) {
   const busy = ui.job?.kind === 'decline' && ui.job.refId === ref.id;
   const lines = v?.lines || [];
   return `<article class="card watch-card ${rating > 0 ? 'liked' : rating < 0 ? 'rejected' : ''}" id="ref-${esc(ref.id)}">
-    <header class="watch-head"><div><strong>${esc(ref.author || 'Auteur non renseigné')}</strong>
-      <div class="small">${[refDate(ref), `${Number(ref.likes) || 0} réactions`, `${Number(ref.comments) || 0} commentaires`, ref.isDocument ? 'carrousel' : pics.length ? 'avec visuel' : ''].filter(Boolean).join(' · ')}</div></div>
-      ${ref.url && /^https:\/\//i.test(ref.url) ? `<a class="small" href="${esc(ref.url)}" target="_blank" rel="noopener noreferrer">Post d’origine ↗</a>` : ''}</header>
-    <div class="watch-text ${open || !long ? '' : 'folded'}">${detail
-      ? ref.text.split(/\n/).map((l) => { const t = l.trim(); if (!t) return '<br>'; const a = lines.find((x) => x.text === t); return `<button class="watch-line ${a ? (a.liked ? 'up' : 'down') : ''}" data-action="watch-line" data-id="${esc(ref.id)}" data-line="${esc(t)}" title="${a ? esc(a.reason || (a.liked ? 'aimée' : 'rejetée')) : 'Donner un avis sur cette phrase'}">${esc(l)}</button>`; }).join('')
-      : esc(ref.text)}</div>
-    ${long && !full ? `<button class="btn ghost sm" data-action="watch-open" data-id="${esc(ref.id)}">${open ? 'Replier' : 'Lire tout le post'}</button>` : ''}
-    ${pics.length ? `<div class="watch-media">${pics.slice(0, 6).map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" alt="Visuel du post" loading="lazy" referrerpolicy="no-referrer" onerror="this.closest('a').remove()"></a>`).join('')}</div>` : ''}
+    <div class="li watch-li">
+      <div class="li-head"><div class="avatar">${initials(ref.author || '?')}</div><div style="flex:1;min-width:0"><div class="li-name">${esc(ref.author || 'Auteur non renseigné')}</div><div class="li-sub">${esc([refDate(ref), ref.isDocument ? 'carrousel' : ''].filter(Boolean).join(' · ') || 'LinkedIn')} · 🌐</div></div>
+        ${ref.url && /^https:\/\//i.test(ref.url) ? `<a class="small" href="${esc(ref.url)}" target="_blank" rel="noopener noreferrer" title="Voir sur LinkedIn">↗</a>` : ''}</div>
+      <div class="li-text watch-text ${open || !long ? '' : 'folded'}">${detail
+        ? ref.text.split(/\n/).map((l) => { const t = l.trim(); if (!t) return '<br>'; const a = lines.find((x) => x.text === t); return `<button class="watch-line ${a ? (a.liked ? 'up' : 'down') : ''}" data-action="watch-line" data-id="${esc(ref.id)}" data-line="${esc(t)}" title="${a ? esc(a.reason || (a.liked ? 'aimée' : 'rejetée')) : 'Donner un avis sur cette phrase'}">${esc(l)}</button>`; }).join('')
+        : esc(ref.text)}</div>
+      ${long && !full ? `<div class="li-text" style="padding-top:0"><button class="li-more" data-action="watch-open" data-id="${esc(ref.id)}">${open ? 'voir moins' : '…voir plus'}</button></div>` : ''}
+      ${pics.length ? `<div class="watch-li-media n${Math.min(pics.length, 3)}">${pics.slice(0, 3).map((u, i) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" alt="Visuel du post" loading="lazy" referrerpolicy="no-referrer" onerror="this.closest('a').remove()">${i === 2 && pics.length > 3 ? `<span class="watch-li-plus">+${pics.length - 3}</span>` : ''}</a>`).join('')}</div>` : ''}
+      <div class="li-stats"><span>👍❤️ ${Number(ref.likes) || 0}</span><span>${Number(ref.comments) || 0} commentaire${Number(ref.comments) > 1 ? 's' : ''}</span></div>
+    </div>
     <div class="watch-votes">${[[-1, '👎 Je n’aime pas'], [1, '👍 J’aime'], [2, '❤️ J’adore']].map(([r, l]) => `<button class="btn sm ${rating === r ? 'primary' : 'soft'}" aria-pressed="${rating === r}" data-action="watch-vote" data-id="${esc(ref.id)}" data-rating="${r}">${l}</button>`).join('')}
       ${rating ? `<button class="btn ghost sm" data-action="watch-detail" data-id="${esc(ref.id)}">${detail ? 'Fermer' : 'Préciser (facultatif)'}</button>` : ''}</div>
     ${rating && detail ? `<div class="watch-detail stack">
@@ -858,6 +860,8 @@ function renderWatchPosts() {
   const list = all.filter((r) => (w.filter === 'all' || (w.filter === 'todo' ? !refVote(r.id) : w.filter === 'liked' ? refVote(r.id)?.rating > 0 : refVote(r.id)?.rating < 0))
     && (!w.author || r.author === w.author) && (!q || r.text.toLowerCase().includes(q)))
     .sort((a, b) => (w.sort === 'recent' ? String(b.postedAt || b.createdAt || '').localeCompare(String(a.postedAt || a.createdAt || '')) : engagement(b) - engagement(a)));
+  // Tri « meilleurs » : on alterne les auteurs pour ne pas voir dix posts du même créateur d'affilée.
+  if (w.sort !== 'recent' && !w.author) { const by = new Map(); for (const r of list) { if (!by.has(r.author)) by.set(r.author, []); by.get(r.author).push(r); } const queues = [...by.values()]; list.length = 0; while (queues.some((q) => q.length)) for (const q of queues) if (q.length) list.push(q.shift()); }
   const per = 12;
   const shown = list.slice(0, w.page * per);
   return `<p class="sub">${all.length} vrais posts de la veille de ${esc(o.name)}. Dis simplement ce qui te plaît : chaque « J’aime » peut devenir un brouillon pour ton activité.</p>
